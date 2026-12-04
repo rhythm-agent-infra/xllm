@@ -74,3 +74,15 @@ cc_library(
     Folly::folly
     torch
 )
+
+cc_library(
+  NAME
+    pd_push_plan
+  HDRS
+    pd_push_plan.h
+  SRCS
+    pd_push_plan.cpp
+  DEPS
+    :request
+    :util
+)

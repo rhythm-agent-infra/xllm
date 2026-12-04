@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstddef>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -197,6 +198,16 @@ class KVCacheState {
     pushed_local_block_count_ = n;
   }
 
+  void track_pd_push(std::shared_future<void> receipt) {
+    pd_push_receipts_.push_back(std::move(receipt));
+  }
+  void wait_for_pd_push() {
+    for (const auto& receipt : pd_push_receipts_) {
+      receipt.get();
+    }
+    pd_push_receipts_.clear();
+  }
+
   size_t next_transfer_block_idx() const;
   void advance_transfer_block_idx(size_t idx);
 
@@ -237,6 +248,7 @@ class KVCacheState {
 
   // transfer kv info for disaggregated PD mode.
   std::optional<TransferKVInfo> transfer_kv_info_;
+  std::vector<std::shared_future<void>> pd_push_receipts_;
 
   // next logical prompt block index that needs PD PUSH transfer.
   size_t next_transfer_block_idx_ = 0;
