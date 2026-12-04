@@ -47,7 +47,9 @@ void BatchState::add(Sequence* sequence, uint32_t allowed_max_token) {
 }
 
 void BatchState::retain_host_restore_blocks(Sequence& sequence) {
-  auto retained = sequence.take_host_restore_blocks();
+  // Building a batch borrows the restore. Until dispatch, an abandoned
+  // batch must leave the sequence able to join another forward.
+  auto retained = sequence.host_restore_blocks();
   if (retained != nullptr) {
     pending_cache_leases_.reserve(pending_cache_leases_.size() + 1);
     pending_cache_leases_.emplace_back(std::move(retained));
@@ -132,6 +134,9 @@ std::vector<Sequence*> BatchState::group_sequences() const {
 }
 
 void BatchState::submit_forward() {
+  if (kv_transfers_) {
+    kv_transfers_->submit();
+  }
   if (forward_cache_lease_) {
     forward_cache_lease_->submit_forward();
   }
@@ -141,8 +146,8 @@ void BatchState::submit_forward() {
 }
 
 void BatchState::complete_forward() {
-  if (auto complete = std::exchange(complete_writeback_, {})) {
-    complete();
+  if (kv_transfers_) {
+    kv_transfers_->complete();
   }
   if (forward_cache_lease_) {
     forward_cache_lease_->complete_forward();
@@ -220,9 +225,11 @@ Input BatchState::build_forward_input(const BatchInputData& data,
       data, &args, options, thread_pool, mapping_tracker);
   auto input = builder.build_forward_input<Input>();
 
-  input.input_params.meta.requires_host_restore =
-      std::exchange(requires_host_restore_, false);
-  input.input_params.meta.host_writeback = std::move(host_writeback_);
+  if (kv_transfers_) {
+    input.input_params.meta.requires_host_restore =
+        kv_transfers_->take_host_restore();
+    input.input_params.meta.host_writeback = kv_transfers_->take_blocks();
+  }
   input.runtime.cache_lease = forward_cache_lease_;
   return input;
 }

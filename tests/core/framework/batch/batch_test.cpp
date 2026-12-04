@@ -782,7 +782,7 @@ TEST(BatchTest, ConsumesRestoreRequirementWhenBuildingInput) {
   sequence.add_blocks(BlockType::KV, manager.allocate(2));
   Batch batch({&sequence});
   batch.set_batch_id();
-  batch.require_host_restore();
+  batch.bind_kv_transfers().lock()->require_host_restore();
   const LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
   EXPECT_EQ(input.input_params.meta.batch_id, batch.batch_id());
   EXPECT_TRUE(input.input_params.meta.requires_host_restore);
