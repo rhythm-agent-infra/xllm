@@ -36,6 +36,9 @@ limitations under the License.
 
 namespace xllm {
 
+namespace proto {
+class StoreKeyLayout;
+}
 class KVCacheStore;
 class ProcessGroup;
 
@@ -97,6 +100,7 @@ class HierarchyKVTransfer final {
   CacheHandle register_cache(CacheRegistration registration);
   bool finalize_registration();
   void shutdown();
+  void get_store_key_layout(proto::StoreKeyLayout* layout) const;
   [[nodiscard]] bool registration_finalized() const {
     return registration_finalized_;
   }
