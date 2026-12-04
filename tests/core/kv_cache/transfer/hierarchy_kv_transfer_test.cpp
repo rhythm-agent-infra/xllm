@@ -539,7 +539,7 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
       target[0].get_conv_cache().view({kSlots, 3 + kDraftWidth, -1}),
       target[0].get_ssm_cache().view({kSlots, 1 + kDraftWidth, -1})};
   const std::vector<int64_t> committed_rows{1, 1, 1, 1, 3, 1};
-  for (uint64_t round = 0; round < 2; ++round) {
+  for (uint64_t round = 0; round < 3; ++round) {
     std::vector<torch::Tensor> expected;
     for (size_t role = 0; role < slots.size(); ++role) {
       auto& slot = slots[role];
@@ -565,7 +565,36 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
       read.block_type = type;
       read.transfer_type = TransferType::H2D;
     }
-    ASSERT_EQ(transfer.transfer_kv_blocks(round, backup), backup.size());
+    if (round < 2) {
+      ASSERT_EQ(transfer.transfer_kv_blocks(round, backup), backup.size());
+    } else {
+      LlmModelParams input;
+      ModelParamsView params(input);
+      params.meta.host_writeback = {{2, 5, BlockType::KV},
+                                    {2, 5, BlockType::LINEAR}};
+      // The next forward changes the live recurrent slot and produces fresh
+      // target/draft attention KV. Their snapshots have opposite dependencies.
+      for (size_t role = 0; role < 4; ++role) {
+        slots[role][2].zero_();
+      }
+      auto target_write = transfer.start_prefill_writeback(
+          HierarchyKVTransfer::CacheRole::TARGET, params, *stream);
+      slots[4][2].fill_(-7);
+      slots[5][2].fill_(-7);
+      ASSERT_TRUE(target_write->record_event(0, device.index()));
+      for (size_t role = 0; role < 2; ++role) {
+        slots[role][2].copy_(expected[role][0]);
+      }
+      ASSERT_TRUE(target_write->record_event(1, device.index()));
+      target_write->finish();
+      auto draft_write = transfer.start_prefill_writeback(
+          HierarchyKVTransfer::CacheRole::DRAFT, params, *stream);
+      for (size_t role = 2; role < 4; ++role) {
+        slots[role][2].copy_(expected[role][0]);
+      }
+      ASSERT_TRUE(draft_write->record_event(0, device.index()));
+      draft_write->finish();
+    }
     for (auto& slot : slots) {
       slot.fill_(-1);
     }

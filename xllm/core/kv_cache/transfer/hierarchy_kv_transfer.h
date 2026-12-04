@@ -111,6 +111,12 @@ class HierarchyKVTransfer final {
       Slice<BlockTransferInfo>& block_transfer_info);
   std::optional<HostKVLoadHandle> take_load_handle(uint64_t batch_id);
   void set_layer_synchronizer(ModelParamsView& params);
+#if defined(USE_NPU)
+  std::shared_ptr<FabricPrefillWriteback> start_prefill_writeback(
+      CacheRole role,
+      ModelParamsView& params,
+      const Stream& producer);
+#endif
   [[nodiscard]] bool supports_block_type(BlockType block_type) const;
   [[nodiscard]] bool supports_block_type(CacheRole role,
                                          BlockType block_type) const;
