@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <folly/Expected.h>
 #include <folly/futures/Future.h>
 
 #include <cstdint>
@@ -41,16 +40,6 @@ class KVTransferCoordinatorBase {
       uint32_t dp_rank,
       uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info) = 0;
-
-  using LookupResult =
-      folly::Expected<std::shared_ptr<const StoragePrefetchRequest>,
-                      std::string>;
-  using LookupDone = std::function<void(LookupResult)>;
-  virtual void lookup_prefix(
-      uint32_t dp_rank,
-      std::shared_ptr<const StoragePrefetchRequest> candidates,
-      PrefetchResult::StopPredicate stop_requested,
-      LookupDone done) = 0;
 
   virtual void prefetch_from_storage(
       uint32_t dp_rank,

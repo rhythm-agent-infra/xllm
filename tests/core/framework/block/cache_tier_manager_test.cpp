@@ -51,6 +51,7 @@ limitations under the License.
 #include "framework/request/stopping_checker.h"
 #include "framework/sampling/sampling_params.h"
 #include "tests/core/kv_cache/prefix_copy_recorder.h"
+#include "tests/core/kv_cache/store_metadata_test_peer.h"
 
 namespace xllm {
 
@@ -255,13 +256,6 @@ class DeferredOffloadCoordinator final : public KVTransferCoordinatorBase {
     return receipts;
   }
 
-  void lookup_prefix(uint32_t,
-                     std::shared_ptr<const StoragePrefetchRequest> candidates,
-                     PrefetchResult::StopPredicate,
-                     LookupDone done) override {
-    done(std::move(candidates));
-  }
-
   void prefetch_from_storage(
       uint32_t /*dp_rank*/,
       std::shared_ptr<const StoragePrefetchRequest> /*request*/,
@@ -324,13 +318,6 @@ class RecordingHostRestoreCoordinator final : public KVTransferCoordinatorBase {
     pending.promise.setValue(success ? pending.count : 0);
   }
 
-  void lookup_prefix(uint32_t,
-                     std::shared_ptr<const StoragePrefetchRequest> candidates,
-                     PrefetchResult::StopPredicate,
-                     LookupDone done) override {
-    done(std::move(candidates));
-  }
-
   void prefetch_from_storage(
       uint32_t /*dp_rank*/,
       std::shared_ptr<const StoragePrefetchRequest> /*request*/,
@@ -382,22 +369,6 @@ class FakePrefetchCoordinator final : public KVTransferCoordinatorBase {
     return {};
   }
 
-  void lookup_prefix(uint32_t,
-                     std::shared_ptr<const StoragePrefetchRequest> candidates,
-                     PrefetchResult::StopPredicate,
-                     LookupDone done) override {
-    if (lookup_error) {
-      done(folly::makeUnexpected(std::string("Store lookup unavailable")));
-      return;
-    }
-    if (lookup_hits.empty()) {
-      done(std::move(candidates));
-      return;
-    }
-    done(std::make_shared<const StoragePrefetchRequest>(
-        candidates->select_present_prefix(lookup_hits)));
-  }
-
   void prefetch_from_storage(
       uint32_t dp_rank,
       std::shared_ptr<const StoragePrefetchRequest> request,
@@ -413,9 +384,6 @@ class FakePrefetchCoordinator final : public KVTransferCoordinatorBase {
                                                std::move(stop_requested),
                                                std::move(done));
   }
-
-  bool lookup_error = false;
-  std::vector<uint8_t> lookup_hits;
 
   uint32_t dp_rank() const { return dp_rank_; }
 
@@ -3658,9 +3626,12 @@ TEST_F(CacheTierManagerTest, StoreLookupReservesOnlyTheSelectedHostRange) {
   auto options = make_flat_kv_options();
   options.enable_kvcache_store(true);
   auto workers = std::make_shared<FakePrefetchCoordinator>(1);
-  workers->lookup_hits = {1, 1, 0, 1};
   KVCacheManager manager(
       options, 1, nullptr, std::nullopt, std::nullopt, workers);
+  auto& metadata =
+      test::StoreMetadata::attach(manager, /*dp_size=*/1, /*shards=*/2);
+  // Only one shard of the third logical page is absent.
+  metadata.hits = {1, 1, 1, 1, 1, 0, 1, 1};
   auto request = make_test_request(std::vector<int32_t>(513, 73));
   auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
   const auto available = host->num_free_blocks();
@@ -3668,7 +3639,7 @@ TEST_F(CacheTierManagerTest, StoreLookupReservesOnlyTheSelectedHostRange) {
   manager.prefetch_from_storage(request, [&](auto) { ++admissions; });
   EXPECT_EQ(host->num_free_blocks(), available);
   EXPECT_EQ(workers->result(), nullptr);
-  manager.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(manager);
   ASSERT_NE(workers->result(), nullptr);
   ASSERT_EQ(workers->request().units.size(), 2u);
   EXPECT_EQ(host->num_free_blocks() + 2, available);
@@ -3688,6 +3659,7 @@ TEST_F(CacheTierManagerTest,
   auto workers = std::make_shared<FakePrefetchCoordinator>(1);
   KVCacheManager manager(
       options, 1, nullptr, std::nullopt, std::nullopt, workers);
+  auto& metadata = test::StoreMetadata::attach(manager);
   auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
   const std::vector<int32_t> tokens(641, 73);
   seed_host_prefix(host,
@@ -3696,14 +3668,14 @@ TEST_F(CacheTierManagerTest,
 
   for (const bool lookup_error : {true, false}) {
     SCOPED_TRACE(lookup_error);
-    workers->lookup_error = lookup_error;
+    metadata.error = lookup_error;
     auto request = make_test_request(tokens);
     auto& sequence = *request->sequences().front();
     sequence.set_dp_rank(0);
     std::optional<Status> status;
     CacheTierTestPeer::global(manager).prefetch(
         request, [&](auto, Status result) { status = std::move(result); });
-    manager.drain_prefetch_completions();
+    GlobalKVConnectorTestPeer::drain_lookup(manager);
     if (lookup_error) {
       EXPECT_EQ(workers->result(), nullptr);
     } else {
@@ -3735,11 +3707,12 @@ TEST_F(CacheTierManagerTest, StoreDuplicateWorkerEndAdmitsRequestOnce) {
                       std::nullopt,
                       std::nullopt,
                       coordinator);
+  test::StoreMetadata::attach(pool);
   auto request = make_test_request(std::vector<int32_t>(257, 73));
   size_t admissions = 0;
   pool.prefetch_from_storage(request,
                              [&](std::shared_ptr<Request>) { ++admissions; });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   coordinator->finish_worker(/*worker_index=*/0, /*hit_units=*/2);
   coordinator->result()->mark_worker_ended(
       /*worker_index=*/0, /*worker_ok=*/true, /*worker_quiescent=*/true);
@@ -3768,6 +3741,7 @@ TEST_F(CacheTierManagerTest, StoreMultiSequenceRequestWaitsForEveryRank) {
                       std::nullopt,
                       std::nullopt,
                       coordinator);
+  test::StoreMetadata::attach(pool, /*dp_size=*/2);
   auto request = make_test_request(std::vector<int32_t>(257, 79), 2);
   ASSERT_TRUE(request->expand_sequences(/*share_prefix=*/false));
   ASSERT_EQ(request->sequences().size(), 2u);
@@ -3782,7 +3756,7 @@ TEST_F(CacheTierManagerTest, StoreMultiSequenceRequestWaitsForEveryRank) {
     EXPECT_EQ(ready, request);
     ++admissions;
   });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   EXPECT_EQ(coordinator->dp_rank(), 1u);
   pool.drain_prefetch_completions();
   EXPECT_EQ(admissions, 0u);
@@ -3805,6 +3779,7 @@ TEST_F(CacheTierManagerTest, StoreShutdownWaitsForWritesAndDrainsCancellation) {
                       std::nullopt,
                       std::nullopt,
                       coordinator);
+  test::StoreMetadata::attach(pool);
   BlockManager* host =
       CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   const size_t free_before = host->num_free_blocks();
@@ -3812,7 +3787,7 @@ TEST_F(CacheTierManagerTest, StoreShutdownWaitsForWritesAndDrainsCancellation) {
   size_t admissions = 0;
   pool.prefetch_from_storage(request,
                              [&](std::shared_ptr<Request>) { ++admissions; });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   request->set_cancel();
   std::promise<void> destroying;
   auto teardown = std::async(std::launch::async, [&] {
@@ -3843,6 +3818,7 @@ TEST_F(CacheTierManagerTest, StoragePrefetchTimeoutWaitsForWorkersToEnd) {
                       std::nullopt,
                       std::nullopt,
                       coordinator);
+  test::StoreMetadata::attach(pool);
   std::vector<int32_t> tokens(1025, 83);
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -3854,7 +3830,7 @@ TEST_F(CacheTierManagerTest, StoragePrefetchTimeoutWaitsForWorkersToEnd) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   ASSERT_NE(coordinator->result(), nullptr);
   EXPECT_EQ(coordinator->request().units.size(), 8u);
   EXPECT_EQ(coordinator->request().batch_count(2), 4u);
@@ -3902,6 +3878,7 @@ TEST_F(CacheTierManagerTest, StoragePrefetchPublishesOnlyAfterAllTpWorkersEnd) {
                       std::nullopt,
                       std::nullopt,
                       coordinator);
+  test::StoreMetadata::attach(pool);
   std::vector<int32_t> tokens(1025, 73);
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -3910,7 +3887,7 @@ TEST_F(CacheTierManagerTest, StoragePrefetchPublishesOnlyAfterAllTpWorkersEnd) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   ASSERT_EQ(coordinator->dp_rank(), 0u);
   ASSERT_EQ(coordinator->request().units.size(), 8u);
   ASSERT_NE(coordinator->result(), nullptr);
@@ -3952,6 +3929,7 @@ TEST_F(CacheTierManagerTest, CancelledStoragePrefetchReleasesReservedBlocks) {
                       std::nullopt,
                       std::nullopt,
                       coordinator);
+  test::StoreMetadata::attach(pool);
   std::vector<int32_t> tokens(1025);
   for (size_t i = 0; i < tokens.size(); ++i) {
     tokens[i] = static_cast<int32_t>(i / 128);
@@ -3970,7 +3948,7 @@ TEST_F(CacheTierManagerTest, CancelledStoragePrefetchReleasesReservedBlocks) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   ASSERT_NE(coordinator->result(), nullptr);
   ASSERT_LT(host_leaf->num_free_blocks(), free_blocks_before);
   request->set_cancel();
@@ -3996,7 +3974,7 @@ TEST_F(CacheTierManagerTest, CancelledStoragePrefetchReleasesReservedBlocks) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   const size_t free_blocks_during_write = host_leaf->num_free_blocks();
   ASSERT_LT(free_blocks_during_write, free_blocks_before);
   coordinator->finish_worker(/*worker_index=*/0,
@@ -4015,7 +3993,7 @@ TEST_F(CacheTierManagerTest, CancelledStoragePrefetchReleasesReservedBlocks) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   EXPECT_TRUE(completed);
   const auto& local = request->sequences().front()->host_kv_state();
   EXPECT_TRUE(local.prefix_cache_matched());
@@ -4034,6 +4012,7 @@ TEST_F(CacheTierManagerTest, FailedStoragePrefetchDoesNotPublishHostPrefix) {
                       std::nullopt,
                       std::nullopt,
                       engine);
+  test::StoreMetadata::attach(pool);
   std::vector<int32_t> tokens(1025, 41);
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -4044,7 +4023,7 @@ TEST_F(CacheTierManagerTest, FailedStoragePrefetchDoesNotPublishHostPrefix) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   ASSERT_NE(engine->result(), nullptr);
   engine->finish_worker(/*worker_index=*/0,
                         /*hit_units=*/0,
@@ -4072,6 +4051,7 @@ TEST_F(CacheTierManagerTest,
                       std::nullopt,
                       std::nullopt,
                       coordinator);
+  test::StoreMetadata::attach(pool);
   std::vector<int32_t> tokens(kPromptTokens, 79);
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -4080,7 +4060,7 @@ TEST_F(CacheTierManagerTest,
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   ASSERT_NE(coordinator->result(), nullptr);
   EXPECT_EQ(coordinator->request().units.size(), 1u);
   EXPECT_EQ(coordinator->request().units[0].end, 34u);
@@ -4118,6 +4098,7 @@ TEST_F(CacheTierManagerTest, TypedStoragePrefetchStopsAtFirstIncompleteUnit) {
                       std::nullopt,
                       std::nullopt,
                       coordinator);
+  test::StoreMetadata::attach(pool);
   std::vector<int32_t> tokens(kPromptTokens, 79);
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -4126,7 +4107,7 @@ TEST_F(CacheTierManagerTest, TypedStoragePrefetchStopsAtFirstIncompleteUnit) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   ASSERT_NE(coordinator->result(), nullptr);
   ASSERT_EQ(coordinator->request().units.size(), 2u);
   EXPECT_EQ(coordinator->request().units[1].end, 68u);
@@ -4338,22 +4319,23 @@ TEST_F(CacheTierManagerTest,
     SCOPED_TRACE(::testing::Message() << deepest << ", Get hit=" << get_hit);
     auto engine = std::make_shared<FakePrefetchCoordinator>(
         /*worker_count=*/1, /*timeout_ms=*/-1, /*batch_size=*/4);
-    engine->lookup_hits.assign(8, 1);
-    for (size_t i = deepest; i < 4; ++i) {
-      engine->lookup_hits[2 * i + 1] = 0;
-    }
     KVCacheManager pool(options,
                         /*dp_size=*/1,
                         /*page_allocator=*/nullptr,
                         std::nullopt,
                         std::nullopt,
                         engine);
+    auto& metadata = test::StoreMetadata::attach(pool);
+    metadata.hits.assign(8, 1);
+    for (size_t i = deepest; i < 4; ++i) {
+      metadata.hits[2 * i + 1] = 0;
+    }
     auto request = make_test_request(std::vector<int32_t>(513, 97));
     Sequence* sequence = request->sequences().front().get();
     bool completed = false;
     pool.prefetch_from_storage(
         request, [&](std::shared_ptr<Request>) { completed = true; });
-    pool.drain_prefetch_completions();
+    GlobalKVConnectorTestPeer::drain_lookup(pool);
     int32_t destination = -1;
     if (deepest != 0) {
       ASSERT_NE(engine->result(), nullptr);
