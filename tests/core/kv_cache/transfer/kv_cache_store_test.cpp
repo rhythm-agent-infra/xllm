@@ -207,6 +207,7 @@ KVCacheStoreInitConfig make_store_config(
 }
 
 TEST(LMCacheStoreTest, UnconfirmedDmaStopsTheWorker) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
   using State = mooncake::TransferStatusEnum;
   using Clock = std::chrono::steady_clock;
   for (const auto state : {State::WAITING, State::PENDING, State::TIMEOUT}) {
